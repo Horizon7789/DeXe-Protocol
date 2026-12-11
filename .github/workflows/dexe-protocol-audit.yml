@@ -1,0 +1,149 @@
+name: DeXe Protocol Remote Audit
+
+on:
+  push:
+    branches: [audit/dexe-protocol-20261206]
+    paths:
+      - ".github/workflows/dexe-protocol-audit.yml"
+      - "test/gov/onlyBABTHolder.bypass.poc.test.js"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dexe-protocol-remote-audit
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout fork under test
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Record exact source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "Repository: https://github.com/Horizon7789/DeXe-Protocol"
+            echo "Branch: ${GITHUB_REF_NAME}"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Commit date: $(git show -s --format=%cI HEAD)"
+            echo "Submodules: intentionally not initialized"
+            git status --short
+          } | tee repository-manifest.txt
+
+      - name: Inventory contracts and supporting files
+        shell: bash
+        run: |
+          set -euo pipefail
+          find contracts -type f -name '*.sol' | sort > contracts-inventory.txt
+          find test tests deploy migrations scripts -type f 2>/dev/null | sort > supporting-files-inventory.txt || true
+          find audits -maxdepth 2 -type f 2>/dev/null | sort > prior-audits-inventory.txt || true
+          printf 'Solidity files: '; wc -l < contracts-inventory.txt
+          printf 'Supporting files: '; wc -l < supporting-files-inventory.txt
+          printf 'Prior audit files: '; wc -l < prior-audits-inventory.txt
+
+      - name: Build attack-surface maps
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -RInE --include='*.sol' --exclude-dir=mock 'function[[:space:]]+[A-Za-z0-9_]+.*(public|external)' contracts > public-external-functions.txt || true
+          grep -RInE --include='*.sol' --exclude-dir=mock '(transferFrom|safeTransferFrom|safeTransfer|transfer\(|mint\(|burn\(|withdraw|redeem|claim|execute|delegatecall|callcode|selfdestruct|ecrecover|recover\(|permit\(|initialize|reinitializer|upgradeTo|_authorizeUpgrade|onlyOwner|onlyRole|unchecked|assembly)' contracts > security-sinks-and-guards.txt || true
+          grep -RInE --include='*.sol' --exclude-dir=mock '(TODO|FIXME|XXX|HACK|require\(|assert\(|\.call\{|\.delegatecall\{|\.staticcall\{)' contracts > review-markers.txt || true
+          grep -RInE --include='*.sol' '(function[[:space:]].*(public|external)|onlyOwner|onlyRole|initializer|reinitializer|delegatecall|upgradeTo)' contracts/proxy contracts/core contracts/factory contracts/gov contracts/user > critical-path-candidates.txt || true
+
+      - name: Retrieve published audit reports
+        shell: bash
+        run: |
+          set +e
+          mkdir -p prior-audits
+          for url in \
+            https://github.com/dexe-network/DeXe-Protocol/raw/refs/heads/master/audits/certik-2023-05-04.pdf \
+            https://github.com/dexe-network/DeXe-Protocol/raw/refs/heads/master/audits/cyfrin-2023-11-10.pdf \
+            https://github.com/dexe-network/DeXe-Protocol/raw/refs/heads/master/audits/hacken-2023-05-22.pdf \
+            https://github.com/dexe-network/DeXe-Protocol/raw/refs/heads/master/audits/ambisafe-2023-07-18.pdf \
+            https://github.com/dexe-network/DeXe-Protocol/raw/refs/heads/master/audits/ambisafe-2023-11-10.pdf; do
+            name="${url##*/}"
+            curl -fLsS "$url" -o "prior-audits/$name" || echo "DOWNLOAD_FAILED $name"
+          done
+          for pdf in prior-audits/*.pdf; do
+            [ -f "$pdf" ] || continue
+            pdftotext -layout "$pdf" "${pdf%.pdf}.txt" || true
+          done
+          find prior-audits -maxdepth 1 -type f -printf '%f %s bytes\n' | sort > prior-audits-manifest.txt
+          exit 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.19.5
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Cache installed dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: dexe-node-modules-${{ runner.os }}-node20-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies on cache miss
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          npm install --no-save --package-lock=false --legacy-peer-deps 2>&1 | tee npm-install.log
+          status=${PIPESTATUS[0]}
+          echo "$status" > npm-install.exit
+          exit "$status"
+
+      - name: Cache compiled Hardhat artifacts
+        id: build-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            artifacts
+            cache
+          key: dexe-hardhat-${{ runner.os }}-${{ hashFiles('contracts/**/*.sol', 'hardhat.config.js', 'package-lock.json') }}
+
+      - name: Compile contracts on cache miss
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          npx hardhat compile 2>&1 | tee compile.log
+          status=${PIPESTATUS[0]}
+          echo "$status" > compile.exit
+          exit "$status"
+
+      - name: Run onlyBABTHolder local PoC
+        shell: bash
+        run: |
+          npx hardhat test test/gov/onlyBABTHolder.bypass.poc.test.js --no-compile 2>&1 | tee onlyBABTHolder-poc.log
+          status=${PIPESTATUS[0]}
+          echo "$status" > onlyBABTHolder-poc.exit
+          exit "$status"
+
+      - name: Publish run summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## DeXe Protocol fork audit"
+            echo ""
+            echo "- Repository: https://github.com/Horizon7789/DeXe-Protocol"
+            echo "- Revision: $(git rev-parse HEAD 2>/dev/null || echo unavailable)"
+            echo "- Solidity files: $(wc -l < contracts-inventory.txt 2>/dev/null || echo 0)"
+            echo "- Dependency cache: node_modules restored when lockfile unchanged"
+            echo "- Build cache: Hardhat artifacts restored when Solidity sources/config unchanged"
+            echo "- npm install exit: $(cat npm-install.exit 2>/dev/null || echo cache-hit-or-not-run)"
+            echo "- Compile exit: $(cat compile.exit 2>/dev/null || echo cache-hit-or-not-run)"
+            echo "- onlyBABTHolder local PoC exit: $(cat onlyBABTHolder-poc.exit 2>/dev/null || echo not-run)"
+            echo ""
+            echo "This workflow tests the checked-out fork revision. It does not run a mainnet fork or claim live deployment exploitability."
+          } >> "$GITHUB_STEP_SUMMARY"
